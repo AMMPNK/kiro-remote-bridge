@@ -30,8 +30,12 @@ const TAIL_WAIT = 1400;
 
 // ---------------------------------------------------------------- 隔离环境
 const SANDBOX = mkdtempSync(join(tmpdir(), 'krb-e2e-'));
-const REAL_HOME = process.env.HOME;
+const REAL_ENV = Object.fromEntries(
+  ['HOME', 'USERPROFILE', 'APPDATA'].map((name) => [name, process.env[name]])
+);
 process.env.HOME = SANDBOX;
+process.env.USERPROFILE = SANDBOX;
+process.env.APPDATA = join(SANDBOX, 'AppData', 'Roaming');
 
 const SID = 'sess_e2e_main';
 const SID2 = 'sess_e2e_other';
@@ -429,7 +433,10 @@ try {
 }
 ext.deactivate();
 Module._resolveFilename = origResolve;
-process.env.HOME = REAL_HOME;
+for (const [name, value] of Object.entries(REAL_ENV)) {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
 rmSync(SANDBOX, { recursive: true, force: true });
 
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);

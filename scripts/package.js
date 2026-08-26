@@ -20,6 +20,7 @@ const STAGE = path.join(OUT_DIR, 'stage');
 const WHITELIST = [
   'package.json',
   'src/extension.js',
+  'src/legacySessionStore.js',
   'src/muxClient.js',
   'src/presets.js',
   'src/relay.js',
@@ -37,6 +38,57 @@ const REQUIRED = WHITELIST.slice();
 
 function rmrf(p) {
   fs.rmSync(p, { recursive: true, force: true });
+}
+
+function runPowerShell(script, env, capture = false) {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+    stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
+    encoding: capture ? 'utf8' : undefined,
+    env: { ...process.env, ...env },
+  });
+}
+
+/**
+ * 生成 zip 格式的 VSIX。Windows 默认没有 zip/unzip，改用系统自带的
+ * PowerShell + .NET；路径只经环境变量传入，不拼进 PowerShell 源码。
+ */
+function createVsix(stage, vsixPath) {
+  if (process.platform === 'win32') {
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      "$src = [Environment]::GetEnvironmentVariable('KRB_VSIX_SOURCE')",
+      "$dest = [Environment]::GetEnvironmentVariable('KRB_VSIX_DESTINATION')",
+      "if ([String]::IsNullOrEmpty($src) -or [String]::IsNullOrEmpty($dest)) { throw 'Missing VSIX paths' }",
+      'if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force }',
+      '[System.IO.Compression.ZipFile]::CreateFromDirectory($src, $dest, [System.IO.Compression.CompressionLevel]::Optimal, $false)',
+    ].join('; ');
+    runPowerShell(script, { KRB_VSIX_SOURCE: stage, KRB_VSIX_DESTINATION: vsixPath });
+    return;
+  }
+  execFileSync('zip', ['-r', '-q', '-X', vsixPath, '.'], { cwd: stage });
+}
+
+function listVsix(vsixPath) {
+  let output;
+  if (process.platform === 'win32') {
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      "$file = [Environment]::GetEnvironmentVariable('KRB_VSIX_FILE')",
+      "if ([String]::IsNullOrEmpty($file)) { throw 'Missing VSIX path' }",
+      '$zip = [System.IO.Compression.ZipFile]::OpenRead($file)',
+      'try { $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }',
+    ].join('; ');
+    output = runPowerShell(script, { KRB_VSIX_FILE: vsixPath }, true);
+  } else {
+    output = execFileSync('unzip', ['-Z1', vsixPath], { encoding: 'utf8' });
+  }
+  return output
+    .split(/\r?\n/)
+    .map((f) => f.replace(/\\/g, '/').replace(/^\.\//, ''))
+    .filter(Boolean);
 }
 
 function main() {
@@ -123,13 +175,11 @@ function main() {
 
   const vsixPath = path.join(OUT_DIR, vsixName);
   rmrf(vsixPath);
-  execFileSync('zip', ['-r', '-q', '-X', vsixPath, '.'], { cwd: STAGE });
+  createVsix(STAGE, vsixPath);
   rmrf(STAGE);
 
   // 产物校验：把包内清单读出来，逐项确认必需文件真的在里面
-  const listing = execFileSync('unzip', ['-Z1', vsixPath], { encoding: 'utf8' })
-    .split('\n')
-    .filter(Boolean);
+  const listing = listVsix(vsixPath);
   const inPkg = new Set(listing);
   const notPacked = REQUIRED.filter((rel) => !inPkg.has(`extension/${rel}`));
   if (notPacked.length) {

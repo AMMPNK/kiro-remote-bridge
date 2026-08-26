@@ -77,6 +77,7 @@ function buildHarness() {
   const sent = [];
   const vibrations = [];
   const src = [
+    'const capabilities = { approve: true };',
     'let pendingItem = null;',
     'let pendingQueue = [];',
     extractFn(script, 'optionTone'),

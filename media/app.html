@@ -446,6 +446,8 @@ function paintDot() {
   dotEl.className = connected ? 'dot ' + (agentBusy || 'on') : 'dot off';
 }
 let sessions = [], view = 'list', openId = null, openTitle = '';
+let backend = 'acp';
+let capabilities = { create: true, approve: true, send: true, cancel: true, streaming: true };
 /**
  * 当前会话是否有正在跑的回合 —— 决定输入区显示「发送」还是「停止」。
  *
@@ -569,7 +571,7 @@ function renderList(keepScroll) {
   openId = null;
   el('back').classList.add('hide');
   el('searchBtn').classList.remove('hide');
-  el('newBtn').classList.remove('hide');
+  el('newBtn').classList.toggle('hide', !capabilities.create);
   el('composer').classList.add('hide');
   el('pend').classList.add('hide');
 
@@ -1169,6 +1171,11 @@ let pendingQueue = [];
  * 靠 showPending() 幂等来做重建，比维护一个「是否可见」的标志可靠。
  */
 function queuePending(list) {
+  if (!capabilities.approve) {
+    pendingQueue = [];
+    hidePending();
+    return;
+  }
   const items = (list || []).filter((p) => p && p.toolCallId);
   if (!items.length) {
     pendingQueue = [];
@@ -1308,6 +1315,11 @@ function cssAttrEscape(s) {
 }
 
 function showPending(p, notify = true) {
+  if (!capabilities.approve) {
+    hidePending();
+    toast('此后端不支持远程审批，请在 Kiro 桌面端处理');
+    return;
+  }
   pendingItem = p;
   el('pq').textContent = [p.title, p.detail].filter(Boolean).join('\n') || '需要确认';
 
@@ -1485,6 +1497,13 @@ function connect() {
         if (Number(m.maxPayload) > 0) {
           maxTotalB64 = Math.floor(Number(m.maxPayload) * FRAME_BUDGET_RATIO);
         }
+        backend = m.backend || 'acp';
+        capabilities = Object.assign(
+          { create: true, approve: true, send: true, cancel: true, streaming: true },
+          m.capabilities || {}
+        );
+        if (!capabilities.approve) queuePending([]);
+        if (view === 'list') renderList(true);
         break;
       case 'sessions': {
         const next = m.items || [];
@@ -1521,10 +1540,11 @@ function connect() {
         break;
       // mux 实时增量：目前只用它做流式思考，正文仍走 tail
       case 'muxUpdate':
-        applyMuxUpdate(m.params);
+        if (capabilities.streaming) applyMuxUpdate(m.params);
         break;
       case 'permission':
-        showPending(m);
+        if (capabilities.approve) showPending(m);
+        else toast('请在 Kiro 桌面端处理审批');
         break;
       case 'sent':
         toast(
@@ -1595,6 +1615,10 @@ let wsList = [], modeList = [], modelList = [], presetDefaults = {};
 let pickedWs = null, pickedMode = null, pickedModel = null;
 
 function openSheet() {
+  if (!capabilities.create) {
+    toast('Windows Legacy 后端不支持远程新建，请在 Kiro 桌面端创建');
+    return;
+  }
   el('sheet').classList.remove('hide');
   for (const id of ['wsChips', 'modeChips', 'modelList']) {
     el(id).innerHTML = '<span class="sh-hint">读取中…</span>';
@@ -1667,6 +1691,11 @@ function renderSheet() {
 el('newBtn').onclick = openSheet;
 el('shBd').onclick = closeSheet;
 el('createBtn').onclick = () => {
+  if (!capabilities.create) {
+    closeSheet();
+    toast('此后端不支持远程新建会话');
+    return;
+  }
   el('createBtn').disabled = true;
   el('createBtn').textContent = '创建中…';
   send('session:create', {

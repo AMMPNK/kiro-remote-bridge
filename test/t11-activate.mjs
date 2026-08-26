@@ -27,8 +27,12 @@ const check = (n, ok, extra = '') => {
 // 就固定了。所以必须在 require 之前改 HOME —— 否则这个测试会往用户真实的
 // ~/.kiro-bridge 里写 agent-probe.json / diagnostics.json，把生产诊断数据覆盖掉。
 const SANDBOX = mkdtempSync(join(tmpdir(), 'krb-activate-'));
-const REAL_HOME = process.env.HOME;
+const REAL_ENV = Object.fromEntries(
+  ['HOME', 'USERPROFILE', 'APPDATA'].map((name) => [name, process.env[name]])
+);
 process.env.HOME = SANDBOX;
+process.env.USERPROFILE = SANDBOX;
+process.env.APPDATA = join(SANDBOX, 'AppData', 'Roaming');
 mkdirSync(join(SANDBOX, '.kiro', 'sessions'), { recursive: true });
 
 const DIAG = join(SANDBOX, '.kiro-bridge');
@@ -130,10 +134,16 @@ check('触发后确实去取了 agent 端点',
 check('触发后落盘了诊断文件', diagFiles().length > 0, diagFiles().join(','));
 
 // ================================================================ 权限
-check('~/.kiro-bridge 目录权限为 700', existsSync(DIAG) && modeOf(DIAG) === '700',
+// Windows 的 stat.mode 不表达 NTFS ACL；这里只能验证文件存在。POSIX 才能验证 0700/0600。
+const checksPosixMode = process.platform !== 'win32';
+check(checksPosixMode ? '~/.kiro-bridge 目录权限为 700' : '~/.kiro-bridge 目录已创建（Windows）',
+  existsSync(DIAG) && (!checksPosixMode || modeOf(DIAG) === '700'),
   existsSync(DIAG) ? modeOf(DIAG) : '目录不存在');
-const bad = diagFiles().filter((f) => modeOf(join(DIAG, f)) !== '600');
-check('落盘文件权限全部为 600', diagFiles().length > 0 && bad.length === 0,
+const bad = checksPosixMode
+  ? diagFiles().filter((f) => modeOf(join(DIAG, f)) !== '600')
+  : [];
+check(checksPosixMode ? '落盘文件权限全部为 600' : '诊断文件均已落盘（Windows）',
+  diagFiles().length > 0 && bad.length === 0,
   bad.length ? bad.map((f) => `${f}=${modeOf(join(DIAG, f))}`).join(' ') : diagFiles().join(','));
 
 // ================================================================ autoStart 仍然独立生效
@@ -277,7 +287,10 @@ check('autoStart 默认为 false', props['kiroBridge.autoStart'].default === fal
 // ---------------------------------------------------------------- 收尾
 ext.deactivate();
 Module._resolveFilename = origResolve;
-process.env.HOME = REAL_HOME;
+for (const [name, value] of Object.entries(REAL_ENV)) {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
 rmSync(SANDBOX, { recursive: true, force: true });
 
 console.log(`结果: ${pass} 通过 / ${fail} 失败`);

@@ -24,8 +24,12 @@ const check = (n, ok, extra = '') => {
 // DIAG_DIR 是 extension.js 的模块顶层常量，必须在 require 之前改 HOME，
 // 否则这个测试会往真实的 ~/.kiro-bridge 里写东西。
 const SANDBOX = mkdtempSync(join(tmpdir(), 'krb-approval-'));
-const REAL_HOME = process.env.HOME;
+const REAL_ENV = Object.fromEntries(
+  ['HOME', 'USERPROFILE', 'APPDATA'].map((name) => [name, process.env[name]])
+);
 process.env.HOME = SANDBOX;
+process.env.USERPROFILE = SANDBOX;
+process.env.APPDATA = join(SANDBOX, 'AppData', 'Roaming');
 mkdirSync(join(SANDBOX, '.kiro', 'sessions'), { recursive: true });
 
 const fakeVscode = {
@@ -579,7 +583,10 @@ check('没有待处理时回空数组而不是 undefined',
 pendingPermissions.clear();
 ext.deactivate();
 Module._resolveFilename = origResolve;
-process.env.HOME = REAL_HOME;
+for (const [name, value] of Object.entries(REAL_ENV)) {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
 rmSync(SANDBOX, { recursive: true, force: true });
 console.log(`\n结果: ${pass} 通过 / ${fail} 失败`);
 process.exit(fail ? 1 : 0);

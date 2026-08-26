@@ -16,6 +16,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const { SessionStore } = require('./sessionStore');
+const { LegacySessionStore } = require('./legacySessionStore');
 const { MuxPool } = require('./muxClient');
 const { Relay } = require('./relay');
 const { parseConfigOptions } = require('./presets');
@@ -69,6 +70,8 @@ let relay;
 let statusBar;
 let tailTimer;
 let listTimer;
+let listPollInFlight = null;
+let pollGeneration = 0;
 /**
  * 手机端打开的会话记在**连接上**（conn.watchedSessionId），不再是一个全局值。
  *
@@ -125,6 +128,13 @@ let awake;
  * 用 Map 而不是单值，因为多台手机可以同时各看一个会话。
  */
 const subscribedTo = new Map();
+/** Legacy Windows execution history signatures, used to avoid duplicate full-history pushes. */
+const legacyHistorySignatures = new Map();
+/** executionId -> last-known-good event；部分 API 响应不得抹掉上一轮已展示的输出。 */
+const legacyExecutionCache = new Map();
+const LEGACY_EXECUTION_CACHE_MAX = 5000;
+/** askAgent 返回 executionId 时立即记住，弥补会话 JSON 尚未落盘的停止窗口。 */
+const recentLegacyExecutions = new Map();
 /** activate 时存下来，轮换 token 后要用它重启中继 */
 let extContext;
 
@@ -142,6 +152,287 @@ function setStatus(text, tooltip) {
 
 // ---------------------------------------------------------------- 手机端消息
 
+function legacyMessageText(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value.map((x) => (x && typeof x.text === 'string' ? x.text : '')).join('');
+  }
+  return value && typeof value.text === 'string' ? value.text : '';
+}
+
+function legacyExecutionId(event) {
+  const payload = event && event.payload;
+  const execution = payload && payload.execution;
+  return String((execution && execution.executionId) || (payload && payload.executionId) || '').trim();
+}
+
+function commandExecutionId(value) {
+  const payload = value && value.payload;
+  const execution = (value && value.execution) || (payload && payload.execution);
+  return String(
+    (value && (value.executionId || value.activeExecutionId)) ||
+    (execution && execution.executionId) ||
+    (payload && payload.executionId) ||
+    ''
+  ).trim();
+}
+
+function mergeExecutionEvents(events, wantedIds) {
+  const wanted = new Set((wantedIds || []).map(String));
+  const byId = new Map();
+  for (const event of events) {
+    const id = legacyExecutionId(event);
+    if (!id || (wanted.size && !wanted.has(id))) continue;
+    const prior = byId.get(id);
+    if (!prior) {
+      byId.set(id, event);
+      continue;
+    }
+    const previousPayload = prior.payload || {};
+    const payload = event.payload || {};
+    const operationsByKey = new Map();
+    for (const op of [...(previousPayload.operations || []), ...(payload.operations || [])]) {
+      if (!op) continue;
+      const key = String(op.id || `${op.type || ''}|${op.startTime || ''}|${op.description || ''}`);
+      // active/history/queue may repeat an operation; the later snapshot has the fresher status/output.
+      operationsByKey.set(key, op);
+    }
+    byId.set(id, {
+      ...prior,
+      ...event,
+      payload: {
+        ...previousPayload,
+        ...payload,
+        execution: { ...(previousPayload.execution || {}), ...(payload.execution || {}) },
+        operations: [...operationsByKey.values()],
+      },
+    });
+  }
+  return [...byId.values()];
+}
+
+function cacheLegacyExecutionEvents(events) {
+  for (const event of events || []) {
+    const id = legacyExecutionId(event);
+    if (!id) continue;
+    const prior = legacyExecutionCache.get(id);
+    const merged = mergeExecutionEvents(prior ? [prior, event] : [event], [id])[0];
+    legacyExecutionCache.delete(id);
+    legacyExecutionCache.set(id, merged);
+  }
+  while (legacyExecutionCache.size > LEGACY_EXECUTION_CACHE_MAX) {
+    legacyExecutionCache.delete(legacyExecutionCache.keys().next().value);
+  }
+}
+
+function executionEventsFrom(data, ids) {
+  return mergeExecutionEvents([
+    ...(Array.isArray(data.history) ? data.history : []),
+    ...(Array.isArray(data.queue) ? data.queue : []),
+    ...(data.activeExecution ? [data.activeExecution] : []),
+  ], ids);
+}
+
+/** Fetch only the executions referenced by the selected Legacy session(s). */
+async function legacyExecutionSnapshot(executionIds) {
+  const ids = [...new Set((executionIds || []).map(String).filter(Boolean))];
+  if (!ids.length) return [];
+  try {
+    const data = await vscode.commands.executeCommand('kiroAgent.executions.getExecutions', ids);
+    if (!data || typeof data !== 'object') return null;
+    const fresh = executionEventsFrom(data, ids);
+    cacheLegacyExecutionEvents(fresh);
+    const freshIds = new Set(fresh.map(legacyExecutionId));
+    const missing = ids.filter((id) => !freshIds.has(id));
+    if (missing.length) {
+      log(`[legacy] execution 快照缺少 ${missing.length}/${ids.length} 项，使用 last-known-good 补齐`);
+    }
+    // API 的 active/history/queue 迁移可能只返回部分 ID；已见过的执行永不因一次缺项消失。
+    return ids.map((id) => legacyExecutionCache.get(id)).filter(Boolean);
+  } catch (err) {
+    log(`[legacy] 读取 execution history 失败: ${err && err.message}`);
+    return null;
+  }
+}
+
+async function legacyExecutionMessages(sessionId, snapshot) {
+  const source = snapshot === undefined
+    ? await legacyExecutionSnapshot(store.executionIds(sessionId))
+    : snapshot;
+  if (source === null) return null;
+  const events = source
+    .filter((event) => {
+      const p = event && event.payload;
+      return p && (p.chatSessionId === sessionId || (p.execution && p.execution.chatSessionId === sessionId));
+    })
+    .sort((a, b) => {
+      const ax = a.payload && a.payload.execution;
+      const bx = b.payload && b.payload.execution;
+      return Number((ax && ax.startTime) || 0) - Number((bx && bx.startTime) || 0);
+    });
+  const messages = [];
+  const seenOperations = new Set();
+  for (const event of events) {
+    const p = event.payload || {};
+    const execution = p.execution || {};
+    const executionId = execution.executionId || p.executionId;
+    const operations = Array.isArray(p.operations) ? p.operations : [];
+    for (const op of operations) {
+      if (!op) continue;
+      const opKey = `${executionId || ''}|${op.id || `${op.type || ''}|${op.startTime || ''}|${op.description || ''}`}`;
+      if (seenOperations.has(opKey)) continue;
+      seenOperations.add(opKey);
+      const ts = op.startTime || execution.startTime || null;
+      if (op.type === 'UserChat') {
+        const text = legacyMessageText(op.message).trim();
+        if (text) messages.push({ kind: 'message', role: 'user', text, ts, executionId });
+      } else if (op.type === 'Say' || op.type === 'TextResponse') {
+        const text = legacyMessageText((op.output && op.output.message) || op.description).trim();
+        if (text) messages.push({ kind: 'message', role: 'assistant', text, ts, executionId });
+      } else if (op.type === 'Reasoning') {
+        const text = legacyMessageText(op.output && op.output.message).trim();
+        if (text) messages.push({ kind: 'reasoning', role: 'assistant', text, ts, startTs: ts, executionId });
+      } else if (op.type === 'Command' || /Tool|File|Search|Diagnostics|Code|Hook/i.test(String(op.type))) {
+        messages.push({
+          kind: 'tool',
+          toolCallId: op.id,
+          toolName: op.toolName || op.type,
+          status: op.status,
+          title: op.description || op.type,
+          preview: legacyMessageText((op.output && (op.output.message || op.output.response)) || op.command).slice(0, 200),
+          ts,
+          executionId,
+        });
+      }
+    }
+  }
+  return messages;
+}
+
+function mergeLegacyMessages(fileMessages, executionMessages) {
+  const base = Array.isArray(fileMessages) ? fileMessages : [];
+  const rich = Array.isArray(executionMessages) ? executionMessages : [];
+  const richByExecution = new Map();
+  const loose = [];
+  for (const message of rich) {
+    if (message.executionId) {
+      const id = String(message.executionId);
+      if (!richByExecution.has(id)) richByExecution.set(id, []);
+      richByExecution.get(id).push(message);
+    } else {
+      loose.push(message);
+    }
+  }
+
+  const merged = [];
+  const emitted = new Set();
+  const usedExecutions = new Set();
+  const fileUserTexts = new Set(base.filter((m) => m && m.role === 'user').map((m) => m.text));
+  const keyOf = (m) => {
+    if (m.messageId) return `message:${m.messageId}`;
+    if (m.toolCallId) return `tool:${m.executionId || ''}:${m.toolCallId}`;
+    return `${m.executionId || ''}:${m.kind || ''}:${m.role || ''}:${m.text || ''}:${m.ts || ''}`;
+  };
+  const add = (message) => {
+    if (!message) return;
+    const key = keyOf(message);
+    if (emitted.has(key)) return;
+    emitted.add(key);
+    merged.push(message);
+  };
+
+  for (const message of base) {
+    add(message);
+    const id = message && message.executionId && String(message.executionId);
+    if (!id || usedExecutions.has(id) || !richByExecution.has(id)) continue;
+    usedExecutions.add(id);
+    for (const candidate of richByExecution.get(id)) {
+      if (candidate.role === 'user' && fileUserTexts.has(candidate.text)) continue;
+      add(candidate);
+    }
+  }
+  for (const [id, messages] of richByExecution) {
+    if (usedExecutions.has(id)) continue;
+    for (const message of messages) {
+      if (message.role === 'user' && fileUserTexts.has(message.text)) continue;
+      add(message);
+    }
+  }
+  for (const message of loose) add(message);
+  return merged;
+}
+
+async function readSessionHistory(sessionId, limit = 400, snapshot) {
+  const base = store.readHistory(sessionId, limit);
+  if (!store.isLegacy) return base;
+  const rich = await legacyExecutionMessages(sessionId, snapshot);
+  if (rich === null) {
+    throw new Error('暂时无法读取 Windows Legacy execution history；已保留手机上的现有内容，请稍后重试。');
+  }
+  const merged = mergeLegacyMessages(base.messages, rich);
+  base.messages = merged.length > limit ? merged.slice(-limit) : merged;
+  base.truncated = !!base.truncated || merged.length > limit;
+  return base;
+}
+
+async function pushLegacyHistory(sessionId, snapshot, generation, targetRelay) {
+  const isCurrent = () => generation === pollGeneration && relay === targetRelay;
+  if (!store.isLegacy || !targetRelay || !sessionId || snapshot === null || !isCurrent()) return;
+  const h = await readSessionHistory(sessionId, 400, snapshot);
+  // stop/restart may happen while readSessionHistory yields; never publish an old generation to a new relay.
+  if (!isCurrent()) return;
+  const signature = JSON.stringify(h.messages || []);
+  if (legacyHistorySignatures.get(sessionId) === signature) return;
+  legacyHistorySignatures.set(sessionId, signature);
+  targetRelay.broadcastTo((c) => c.watchedSessionId === sessionId, { type: 'history', ...h });
+}
+
+/** Fetch fresh active state for cancellation; never mixes history LKG into liveness. */
+async function legacyFreshExecutionEvents(executionIds) {
+  const ids = [...new Set((executionIds || []).map(String).filter(Boolean))];
+  try {
+    const data = ids.length
+      ? await vscode.commands.executeCommand('kiroAgent.executions.getExecutions', ids)
+      : await vscode.commands.executeCommand('kiroAgent.executions.getExecutions');
+    if (!data || typeof data !== 'object') return [];
+    const active = [
+      ...(Array.isArray(data.activeExecutions) ? data.activeExecutions : []),
+      ...(data.activeExecution ? [data.activeExecution] : []),
+    ];
+    // 停止判断只接受本次响应明确标为 active 的执行；history/queue 与 LKG 只用于展示。
+    return mergeExecutionEvents(active, ids);
+  } catch (err) {
+    log(`[legacy] 读取当前 execution 状态失败: ${err && err.message}`);
+    return [];
+  }
+}
+
+async function legacyActiveExecutionId(sessionId) {
+  const ids = new Set(store.executionIds(sessionId));
+  const recent = recentLegacyExecutions.get(sessionId);
+  if (recent) ids.add(recent);
+
+  let events = await legacyFreshExecutionEvents([...ids]);
+  let hit = events.find((event) => {
+    const p = event && event.payload;
+    const ex = p && p.execution;
+    return ex && ex.chatSessionId === sessionId && /progress|running|yielded/i.test(String(ex.status));
+  });
+  if (!hit) {
+    // 文件尚未写入 executionId 时再做无过滤补查；结果仍必须来自本次新鲜响应。
+    events = await legacyFreshExecutionEvents([]);
+    hit = events.find((event) => {
+      const p = event && event.payload;
+      const ex = p && p.execution;
+      return ex && ex.chatSessionId === sessionId && /progress|running|yielded/i.test(String(ex.status));
+    });
+  }
+  const id = hit && legacyExecutionId(hit);
+  if (id) recentLegacyExecutions.set(sessionId, id);
+  else recentLegacyExecutions.delete(sessionId);
+  return id;
+}
+
 function buildHandlers() {
   return {
     /** 手机连上来就推一次全量，避免它自己发请求 */
@@ -151,6 +442,14 @@ function buildHandlers() {
         type: 'hello',
         workspace: currentWorkspaceName(),
         maxPayload: relay ? relay.maxPayload : undefined,
+        backend: store.isLegacy ? 'legacy' : 'acp',
+        capabilities: {
+          create: !store.isLegacy,
+          approve: !store.isLegacy,
+          send: true,
+          cancel: true,
+          streaming: !store.isLegacy,
+        },
       });
       conn.sendJson({ type: 'sessions', items: store.listSessions() });
       conn.sendJson({ type: 'status', ...store.aggregateStatus(), mux: muxSummary() });
@@ -161,14 +460,13 @@ function buildHandlers() {
       const sessionId = String(msg.sessionId || '');
       // 记在连接上：另一台手机打开别的会话时，这一台的 tail 不受影响
       if (conn) conn.watchedSessionId = sessionId;
-      // 必须订阅：agent 只把权限请求和 session/update 发给已订阅该会话的客户端。
-      // 不订阅的话，电脑侧发起的会话在手机上永远等不到授权框（只能看到从文件读出的
-      // 「待确认」历史卡片，没有按钮），流式思维链也不会有。
-      subscribeSession(sessionId);
-      const h = store.readHistory(sessionId, Number(msg.limit) || 400);
-      // 未处理的授权请求跟历史**同一条消息**回去：顺序天然确定，手机端渲染完历史
-      // 就能把框弹出来。分两条消息发的话，框可能先到、被随后的历史渲染盖住。
-      const pending = pendingPermissionsFor(sessionId);
+      // ACP 才订阅 mux。Legacy 的历史与状态来自 workspace-sessions/executions，
+      // 订阅会把另一套后端的权限事件混进来，甚至触发 viewSession 切换桌面会话。
+      if (!store.isLegacy) subscribeSession(sessionId);
+      const h = await readSessionHistory(sessionId, Number(msg.limit) || 400);
+      if (store.isLegacy) legacyHistorySignatures.set(sessionId, JSON.stringify(h.messages || []));
+      // Legacy 不具备可安全绑定指定会话的审批接口，绝不向它重放 mux 权限。
+      const pending = store.isLegacy ? [] : pendingPermissionsFor(sessionId);
       if (pending.length) {
         log(
           `[approve] session:open 重放 ${pending.length} 条未处理授权 sessionId=${sessionId} ` +
@@ -188,8 +486,11 @@ function buildHandlers() {
       return { type: 'sent', sessionId, via: r.via, attachments: attachments.length };
     },
 
-    /** approve=true 放行，false 拒绝。有细粒度通道就用，否则退回全量命令。 */
+    /** approve=true 放行，false 拒绝。Legacy 后端没有可绑定会话的安全审批接口。 */
     'session:approve': async (msg) => {
+      if (store.isLegacy) {
+        throw new Error('Windows Legacy 后端不支持远程审批；请在 Kiro 桌面端处理此请求。');
+      }
       const approve = msg.approve !== false;
       const toolCallId = msg.toolCallId ? String(msg.toolCallId) : null;
       // optionId 由手机端明确给出（用户点的就是哪个）。没给时才退回按 approve 推断，
@@ -210,6 +511,12 @@ function buildHandlers() {
 
     'session:cancel': async (msg) => {
       const sessionId = String(msg.sessionId || '');
+      if (store.isLegacy) {
+        const executionId = await legacyActiveExecutionId(sessionId);
+        if (!executionId) throw new Error('没有找到该会话正在运行的任务');
+        await vscode.commands.executeCommand('kiroAgent.executions.abortActiveAgent', executionId);
+        return { type: 'cancelled', sessionId, via: 'legacy-command' };
+      }
       const conn = muxPool.pickForWorkspace(workspaceOfSession(sessionId));
       if (conn) {
         conn.cancel(sessionId);
@@ -231,6 +538,9 @@ function buildHandlers() {
     },
 
     'session:create': async (msg) => {
+      if (store.isLegacy) {
+        throw new Error('Windows Legacy 后端暂不支持远程新建会话；请先在 Kiro 桌面端创建。');
+      }
       const r = await createSession(msg.workspacePath, {
         mode: msg.modeId,
         model: msg.modelId,
@@ -248,6 +558,11 @@ function buildHandlers() {
           if (f && f.path && !out.some((x) => x.path === f.path)) {
             out.push({ path: f.path, name: f.label || path.basename(f.path) });
           }
+        }
+      }
+      if (!out.length) {
+        for (const f of vscode.workspace.workspaceFolders || []) {
+          if (f && f.uri && f.uri.fsPath) out.push({ path: f.uri.fsPath, name: f.name || path.basename(f.uri.fsPath) });
         }
       }
       return { type: 'workspaces', items: out };
@@ -672,6 +987,29 @@ function isSessionUnknown(err) {
 
 async function sendToSession(sessionId, text, attachments) {
   const atts = Array.isArray(attachments) ? attachments : [];
+  if (store.isLegacy) {
+    const imageBase64Urls = atts
+      .filter((a) => String((a && a.mimeType) || '').startsWith('image/'))
+      .map((a) => `data:${a.mimeType};base64,${a.data}`);
+    const documentAttachments = atts
+      .filter((a) => !String((a && a.mimeType) || '').startsWith('image/'))
+      .map((a) => ({ data: String(a.data || ''), name: String(a.name || 'file'), mimeType: String(a.mimeType || 'application/octet-stream') }));
+    const promptText = text || `请查看附件：${atts.map((a) => a && a.name).filter(Boolean).join('、')}`;
+    const commandResult = await vscode.commands.executeCommand('kiroAgent.agent.askAgent', {
+      prompt: promptText,
+      files: [],
+      imageBase64Urls,
+      documentAttachments,
+      // Never append to whichever desktop execution happens to be current.
+      appendToCurrentExecutionIfRunning: false,
+      chatSessionId: sessionId,
+    });
+    const returnedExecutionId = commandExecutionId(commandResult);
+    if (returnedExecutionId) recentLegacyExecutions.set(sessionId, returnedExecutionId);
+    log(`[send] via legacy command kiroAgent.agent.askAgent session=${sessionId}`);
+    return { via: 'legacy-command' };
+  }
+
   const prompt = blocksFor(text, atts);
   const wsPath = workspaceOfSession(sessionId);
   const conn = muxPool.pickForWorkspace(wsPath);
@@ -973,15 +1311,15 @@ async function respondPermission(toolCallId, approve, wantOptionId = null) {
     // 刻意不删记录：留着才能在结局到达时对上账
     return { via: 'mux', granularity: 'single', optionId: optionId || null, scope };
   }
-  const cmd = approve ? 'kiroAgent.execution.runOrAcceptAll' : 'kiroAgent.execution.rejectAll';
-  await vscode.commands.executeCommand(cmd);
-  log(`[approve] via command ${cmd}（整批，作用于当前活动会话）`);
-  return { via: 'command', granularity: 'batch' };
+  log(`[approve] 未找到待处理请求 toolCallId=${toolCallId || '(empty)'}，拒绝整批降级`);
+  throw new Error('找不到这个待批准请求；它可能已经处理、过期或不属于当前连接。未执行任何操作。');
 }
 
 // ---------------------------------------------------------------- mux 入站
 
 function onMuxInbound(m) {
+  // Legacy 与 ACP/mux 必须完全隔离，避免权限和流式事件串入另一套会话源。
+  if (store && store.isLegacy) return;
   const { method, params, id, connection } = m;
   // 权限请求：记下来，等手机端决定
   if (/request_permission/i.test(method) && id !== undefined) {
@@ -1057,62 +1395,97 @@ function muxSummary() {
 
 function startPolling() {
   stopPolling();
-  tailTimer = setInterval(() => {
-    if (!relay || relay.clientCount === 0) return;
-    // 每台手机各看一个会话，逐个 tail。store.cursors 是按文件路径记的，
-    // 多个会话并行 tail 互不干扰。
-    for (const sessionId of watchedSessionIds()) {
-      try {
-        const d = store.tail(sessionId);
-        if (!d.messages || !d.messages.length) continue;
-        // 文件里出现 interaction_resolved 就说明这个请求已经有结局了（通常是人在电脑上
-        // 批的）。这是判断「请求还活不活」的权威信号，比拿时钟去猜准。
-        for (const m of d.messages) {
-          if (m.kind === 'resolved') markPermissionResolved(m.toolCallId, m.outcome);
+  const generation = pollGeneration;
+  if (!store.isLegacy) {
+    tailTimer = setInterval(() => {
+      if (!relay || relay.clientCount === 0) return;
+      // 每台手机各看一个会话，逐个 tail。store.cursors 是按文件路径记的，
+      // 多个会话并行 tail 互不干扰。
+      for (const sessionId of watchedSessionIds()) {
+        try {
+          const d = store.tail(sessionId);
+          if (!d.messages || !d.messages.length) continue;
+          // 文件里出现 interaction_resolved 就说明这个请求已经有结局了（通常是人在电脑上
+          // 批的）。这是判断「请求还活不活」的权威信号，比拿时钟去猜准。
+          for (const m of d.messages) {
+            if (m.kind === 'resolved') markPermissionResolved(m.toolCallId, m.outcome);
+          }
+          // 只发给正在看这个会话的连接
+          relay.broadcastTo((c) => c.watchedSessionId === sessionId, {
+            type: d.reset ? 'history' : 'delta',
+            sessionId: d.sessionId,
+            status: d.status,
+            messages: d.messages,
+          });
+        } catch (err) {
+          log(`[tail] ${sessionId} 失败: ${err && err.message}`);
         }
-        // 只发给正在看这个会话的连接
-        relay.broadcastTo((c) => c.watchedSessionId === sessionId, {
-          type: d.reset ? 'history' : 'delta',
-          sessionId: d.sessionId,
-          status: d.status,
-          messages: d.messages,
-        });
-      } catch (err) {
-        log(`[tail] ${sessionId} 失败: ${err && err.message}`);
       }
-    }
-  }, TAIL_INTERVAL_MS);
+    }, TAIL_INTERVAL_MS);
+  }
 
   listTimer = setInterval(() => {
-    if (!relay || relay.clientCount === 0) return;
-    // 订阅是连接级的，重连后会静默失效，所以每轮核对一次（命中时不发请求）
-    ensureSubscribed();
-    try {
-      // 只扫一次目录，状态聚合复用同一份结果
-      const items = store.listSessions();
-      const st = store.aggregateStatus(items);
-      const key = `${st.state}|${st.running}|${st.waiting}`;
-      if (key !== lastStatusKey) {
-        lastStatusKey = key;
-        relay.broadcast({ type: 'status', ...st, mux: muxSummary() }, { droppable: true });
-        setStatus(
-          `$(radio-tower) Bridge ${st.state}`,
-          `远程会话运行中\n状态: ${st.state}\n手机端: ${relay.clientCount} 个`
-        );
+    if (!relay || relay.clientCount === 0 || listPollInFlight) return;
+    const task = Promise.resolve().then(async () => {
+      if (generation !== pollGeneration || !relay) return;
+      const targetRelay = relay;
+      const watched = [...watchedSessionIds()];
+      if (store.isLegacy) {
+        const executionIds = new Set();
+        for (const sessionId of watched) {
+          for (const id of store.executionIds(sessionId)) executionIds.add(id);
+        }
+        // 每轮只取一次 execution snapshot，再按会话拆分，避免 N 个手机触发 N 次全量读取。
+        const snapshot = await legacyExecutionSnapshot([...executionIds]);
+        if (generation !== pollGeneration || relay !== targetRelay) return;
+        for (const sessionId of watched) {
+          try { await pushLegacyHistory(sessionId, snapshot, generation, targetRelay); } catch (err) {
+            log(`[legacy] 刷新 ${sessionId} 失败: ${err && err.message}`);
+          }
+        }
+        const watchedSet = new Set(watched);
+        for (const sessionId of legacyHistorySignatures.keys()) {
+          if (!watchedSet.has(sessionId)) legacyHistorySignatures.delete(sessionId);
+        }
+      } else {
+        // 订阅是连接级的，重连后会静默失效，所以每轮核对一次（命中时不发请求）
+        ensureSubscribed();
       }
-      // 17KB 一帧、每 5 秒一次。对端不在收的时候没必要继续堆，下一轮的数据更新
-      relay.broadcast({ type: 'sessions', items }, { droppable: true });
-    } catch (err) {
-      log(`[list] 失败: ${err && err.message}`);
-    }
+      if (generation !== pollGeneration || relay !== targetRelay) return;
+      try {
+        // 只扫一次目录，状态聚合复用同一份结果
+        const items = store.listSessions();
+        const st = store.aggregateStatus(items);
+        const key = `${st.state}|${st.running}|${st.waiting}`;
+        if (key !== lastStatusKey) {
+          lastStatusKey = key;
+          relay.broadcast({ type: 'status', ...st, mux: muxSummary() }, { droppable: true });
+          setStatus(
+            `$(radio-tower) Bridge ${st.state}`,
+            `远程会话运行中\n状态: ${st.state}\n手机端: ${relay.clientCount} 个`
+          );
+        }
+        // 17KB 一帧、每 5 秒一次。对端不在收的时候没必要继续堆，下一轮的数据更新
+        relay.broadcast({ type: 'sessions', items }, { droppable: true });
+      } catch (err) {
+        log(`[list] 失败: ${err && err.message}`);
+      }
+    }).catch((err) => {
+      log(`[poll] 失败: ${err && err.message}`);
+    }).finally(() => {
+      if (listPollInFlight === task) listPollInFlight = null;
+    });
+    listPollInFlight = task;
   }, LIST_INTERVAL_MS);
 }
 
 function stopPolling() {
+  pollGeneration += 1;
   if (tailTimer) clearInterval(tailTimer);
   if (listTimer) clearInterval(listTimer);
   tailTimer = null;
   listTimer = null;
+  legacyHistorySignatures.clear();
 }
 
 // ---------------------------------------------------------------- 自诊断
@@ -1262,8 +1635,12 @@ async function start(context) {
   // 远程访问的前提是机器活着；出门在外没人能去点一下鼠标
   keepAwake();
 
-  const r = await muxPool.refresh();
-  log(`[mux] endpoints=${r.endpointCount} 已连接=${r.connectedCount}`);
+  if (!store.isLegacy) {
+    const r = await muxPool.refresh();
+    log(`[mux] endpoints=${r.endpointCount} 已连接=${r.connectedCount}`);
+  } else {
+    log('[mux] Windows Legacy 后端已启用，跳过 ACP mux 连接');
+  }
 
   startPolling();
   setStatus('$(radio-tower) Bridge on', '远程会话已启动');
@@ -1321,13 +1698,36 @@ document.getElementById('qr').innerHTML = renderQrSvg(${JSON.stringify(lan)}, 6)
 </script></body></html>`;
 }
 
+function selectSessionStore() {
+  const modern = new SessionStore(log);
+  if (process.platform !== 'win32') return modern;
+
+  const legacy = new LegacySessionStore(log);
+  const modernSessions = modern.listSessions();
+  const legacySessions = legacy.listSessions();
+  if (!legacySessions.length) return modern;
+  if (!modernSessions.length) return legacy;
+
+  // 两种存储都存在时固定选择最近仍在活动的一侧；相同时间优先现代 ACP。
+  // 选择只在 activate 时进行一次，不会在轮询期间来回切换。
+  const modernLatest = Number(modernSessions[0].lastActiveAt || 0);
+  const legacyLatest = Number(legacySessions[0].lastActiveAt || 0);
+  const selected = legacyLatest > modernLatest ? legacy : modern;
+  log(
+    `[store] 同时发现 ACP ${modernSessions.length} 个、Legacy ${legacySessions.length} 个会话；` +
+      `按最近活动时间选择${selected.isLegacy ? ' Legacy' : ' ACP'}`
+  );
+  return selected;
+}
+
 function activate(context) {
   output = vscode.window.createOutputChannel('Kiro Remote Bridge');
   log('扩展已激活');
   extContext = context;
   loadModelOptions();
 
-  store = new SessionStore(log);
+  store = selectSessionStore();
+  log(`[store] 使用${store.isLegacy ? ' Windows Legacy' : ' ACP'}会话存储: ${store.root}`);
   muxPool = new MuxPool(vscode, log);
   muxPool.on('inbound', onMuxInbound);
 

@@ -28,6 +28,8 @@ const MAX_PAYLOAD = 8 * 1024 * 1024;
  * 不在收了（心跳会在约 60 秒后收掉连接）。
  */
 const HIGH_WATER_BYTES = 512 * 1024;
+/** 不可丢帧也不能无限排队；超过 16MB 直接断开，客户端重连后会重新拉取权威历史。 */
+const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
 
 function acceptKey(key) {
   return crypto.createHash('sha1').update(key + GUID).digest('base64');
@@ -112,6 +114,12 @@ class WsConnection extends EventEmitter {
     const fin = (b0 & 0x80) !== 0;
     const opcode = b0 & 0x0f;
     const masked = (b1 & 0x80) !== 0;
+    if (!masked) {
+      // RFC 6455 §5.1：客户端发给服务端的每一帧都必须掩码。
+      this._buf = Buffer.alloc(0);
+      this.close(1002, 'client frames must be masked');
+      return null;
+    }
     let len = b1 & 0x7f;
     let offset = 2;
 
@@ -228,14 +236,18 @@ class WsConnection extends EventEmitter {
    * @param {{droppable?: boolean}} [opts] droppable：这一帧丢掉不造成信息损失
    */
   send(text, opts) {
+    const payload = Buffer.from(String(text), 'utf8');
     // 只有「周期性全量快照」允许丢，因为下一个周期会带来更新的同一份数据。
-    // delta / history 绝不能丢 —— store 的游标已经推进，丢掉就永久少了几条消息，
-    // 而界面上完全看不出来。这类帧宁可继续排队，让心跳去判定连接死没死。
     if (opts && opts.droppable && this.bufferedBytes > HIGH_WATER_BYTES) {
       this.dropped = (this.dropped || 0) + 1;
       return false;
     }
-    return this._sendRaw(OP_TEXT, Buffer.from(String(text), 'utf8'));
+    // history/delta 不能静默丢；连接慢到超过硬上限时主动断开，让客户端重连后全量恢复。
+    if (this.bufferedBytes + payload.length > MAX_BUFFERED_BYTES) {
+      this.terminate();
+      return false;
+    }
+    return this._sendRaw(OP_TEXT, payload);
   }
 
   sendJson(obj, opts) {
@@ -288,6 +300,21 @@ class WsServer extends EventEmitter {
     if (!key || String(version) !== '13') {
       socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
       return;
+    }
+    const origin = req.headers.origin;
+    const host = req.headers.host;
+    if (origin) {
+      let sameOrigin = false;
+      try {
+        const parsed = new URL(String(origin));
+        sameOrigin = /^(http:|https:)$/.test(parsed.protocol) && parsed.host === host;
+      } catch (_) {
+        sameOrigin = false;
+      }
+      if (!sameOrigin) {
+        socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+        return;
+      }
     }
     if (typeof authorize === 'function' && !authorize(req)) {
       socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
