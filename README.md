@@ -218,6 +218,23 @@ cd test/ref && npm i
 
 `media/qr.js` 是自己实现的编码器，`qrcode` 只作为校验基准。
 
+### 辅助脚本
+
+```bash
+node scripts/package.js                    # 打 vsix 到 dist/
+node scripts/release.js --install          # 版本号 + CHANGELOG + tag + 打包 + 装机，一条命令走完
+node scripts/install-local.js              # 直接写进 Kiro 扩展目录（CLI 不可用时的退路，--uninstall 卸载）
+node scripts/clean-empty-sessions.js       # 列出空会话；--apply 备份后删除，--restore <备份目录> 还原
+```
+
+`install-local.js` 只在官方 CLI 装不上时用 —— 它绕过 metadata 写入，正常路径见上面的快速开始。
+`clean-empty-sessions.js` 默认只列不改，判据是双重的（`messages.jsonl` 缺失或为空 **且** 标题仍是 `New Session`）。
+
+### 补充文档
+
+- [`docs/approval-matrix.md`](docs/approval-matrix.md) —— 工具审批的状态矩阵：四种授权范围 × 各端行为，改审批链路前先读它
+- [`docs/manual-regression.md`](docs/manual-regression.md) —— 需要真机 + 真手机的回归清单，自动化测试覆盖不到的那部分
+
 ## 致谢
 
 灵感来自 [hopansh/kiro-remote](https://github.com/hopansh/kiro-remote)（MIT）—— 它先做出了「用手机控制本机 Kiro」这件事，本项目的产品形态（扫码接入、手机端浏览会话、远程审批）受它启发。
